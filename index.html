@@ -399,6 +399,19 @@
       background:transparent; color:rgba(255,255,255,0.65);
     }
     .tool-btn.active{ background:var(--yellow); color:#111316; }
+    .tv-shell.freedraw-mode{ grid-template-columns:1fr; }
+    .tv-shell.freedraw-mode .dock{ display:none; }
+    .tv-free-bar{
+      pointer-events:auto; display:flex; gap:8px; align-items:center;
+    }
+    .color-bar{
+      display:flex; gap:7px; flex-wrap:wrap; justify-content:center; width:100%;
+    }
+    .color-btn{
+      width:30px; height:30px; padding:0; border-radius:50%;
+      border:3px solid rgba(255,255,255,0.28); box-shadow:0 3px 8px rgba(0,0,0,0.4);
+    }
+    .color-btn.sel{ border-color:var(--yellow); transform:scale(1.16); }
 
     .pick-grid{ display:grid; grid-template-columns:repeat(2, 1fr); gap:9px; width:100%; margin:8px 0; }
     .pick-grid.four{ grid-template-columns:repeat(4, 1fr); gap:6px; }
@@ -470,7 +483,11 @@
         <div class="turn-name" id="tvTurnName">—</div>
         <div class="turn-step" id="tvTurnStep">—</div>
       </div>
-      <div class="timer hidden" id="tvTimer">60</div>
+      <div class="tv-free-bar">
+        <div class="timer hidden" id="tvTimer">60</div>
+        <button class="link-btn hidden" id="tvSaveWallBtn">Save Wall</button>
+        <button class="link-btn hidden" id="tvFreeLobbyBtn">Lobby</button>
+      </div>
     </div>
 
     <div class="tv-overlay hidden" id="tvOverlay">
@@ -2871,41 +2888,77 @@ const MiniQR = {
 };
 
 /* ============================================================
-   PEERJS LOADER (unpkg -> jsdelivr fallback) + ICE CONFIG
+   REAL-TIME WSS RELAY (MQTT over TLS WebSocket — works on 4G/5G, Wi-Fi & Smart TVs)
    ============================================================ */
-const PEER_CFG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun1.l.google.com:19302" },
-      { urls: "stun:stun2.l.google.com:19302" },
-      { urls: "stun:stun.cloudflare.com:3478" }
-    ]
-  }
-};
-let peerLoadPromise = null;
-function loadPeerJS(){
-  if(typeof window.Peer !== "undefined") return Promise.resolve(true);
-  if(peerLoadPromise) return peerLoadPromise;
+const MQTT_BROKERS = [
+  "wss://broker.hivemq.com:8884/mqtt",
+  "wss://broker.emqx.io:8084/mqtt"
+];
+let mqttLoadPromise = null;
+function loadMQTT(){
+  if(typeof window.mqtt !== "undefined") return Promise.resolve(true);
+  if(mqttLoadPromise) return mqttLoadPromise;
   const urls = [
-    "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js",
-    "https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"
+    "https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js",
+    "https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"
   ];
-  peerLoadPromise = new Promise(resolve => {
-    let idx = 0;
-    function tryNext(){
-      if(typeof window.Peer !== "undefined"){ resolve(true); return; }
-      if(idx >= urls.length){ resolve(false); return; }
+  mqttLoadPromise = new Promise(resolve => {
+    let i = 0;
+    function next(){
+      if(typeof window.mqtt !== "undefined"){ resolve(true); return; }
+      if(i >= urls.length){ resolve(false); return; }
       const sc = document.createElement("script");
-      sc.src = urls[idx++];
-      sc.onload = () => resolve(typeof window.Peer !== "undefined");
-      sc.onerror = tryNext;
+      sc.src = urls[i++];
+      sc.onload = () => resolve(typeof window.mqtt !== "undefined");
+      sc.onerror = next;
       document.head.appendChild(sc);
     }
-    tryNext();
+    next();
   });
-  return peerLoadPromise;
+  return mqttLoadPromise;
+}
+
+function connectRelay(onConnected, onFailed){
+  loadMQTT().then(ok => {
+    if(!ok){ if(onFailed) onFailed(); return; }
+    let idx = 0;
+    function tryBroker(){
+      if(idx >= MQTT_BROKERS.length){ if(onFailed) onFailed(); return; }
+      const url = MQTT_BROKERS[idx++];
+      let settled = false;
+      const cid = "bow_" + Math.random().toString(36).slice(2, 11);
+      const client = window.mqtt.connect(url, {
+        clientId: cid,
+        clean: true,
+        connectTimeout: 6000,
+        reconnectPeriod: 2500,
+        keepalive: 30
+      });
+      const guard = setTimeout(() => {
+        if(!settled){
+          settled = true;
+          try{ client.end(true); }catch(_){}
+          tryBroker();
+        }
+      }, 6500);
+      client.on("connect", () => {
+        if(!settled){
+          settled = true;
+          clearTimeout(guard);
+          onConnected(client);
+        }
+      });
+      client.on("error", () => {
+        if(!settled){
+          settled = true;
+          clearTimeout(guard);
+          try{ client.end(true); }catch(_){}
+          tryBroker();
+        }
+      });
+    }
+    tryBroker();
+  });
 }
 
 /* ============================================================
@@ -3078,73 +3131,50 @@ function startTvMode(){
   $("openPhoneBtn").onclick = () => window.open(joinUrl, "_blank");
   $("switchToJoinBtn").onclick = () => { location.href = `${location.pathname}?mode=phone`; };
 
-  // Dual transport: BroadcastChannel (same-browser instant) + PeerJS (real phones via WebRTC)
-  let currentRoom = ROOM;
-  let bc = ("BroadcastChannel" in window) ? new BroadcastChannel("bow-room-" + currentRoom) : null;
-  const peers = new Map(); // clientId -> { send(msg), conn }
-  let peerObj = null;
+  // Dual transport: BroadcastChannel (same-browser instant) + MQTT-over-WSS (real phones anywhere)
+  const currentRoom = ROOM;
+  const TOPIC_IN = `bow26/${currentRoom}/to-tv`;
+  const TOPIC_STATE = `bow26/${currentRoom}/state`;
+  const topicPriv = cid => `bow26/${currentRoom}/p/${cid}`;
 
-  function bindBC(){
-    if(!bc) return;
+  const bc = ("BroadcastChannel" in window) ? new BroadcastChannel("bow-room-" + currentRoom) : null;
+  let mqClient = null;
+  const peers = new Map(); // clientId -> { send(msg) }
+
+  if(bc){
     bc.onmessage = ev => {
       const d = ev.data;
       if(!d || d._from !== "phone") return;
-      handleClientMsg(d.msg, m => bc.postMessage({ _from: "tv", to: d.msg.clientId, msg: m }), null);
+      handleClientMsg(d.msg, m => bc.postMessage({ _from: "tv", to: d.msg.clientId, msg: m }));
     };
   }
-  bindBC();
 
-  async function initPeer(){
-    $("tvNetText").textContent = "Connecting Room...";
-    const ok = await loadPeerJS();
-    if(!ok){
-      $("tvNetDot").classList.add("live");
-      $("tvNetText").textContent = "Local Only (No WebRTC)";
-      return;
-    }
-    try{
-      if(peerObj){ try{ peerObj.destroy(); }catch(_){} }
-      peerObj = new Peer("bow-tv-" + currentRoom, PEER_CFG);
-      peerObj.on("open", () => {
-        $("tvNetDot").classList.add("live");
-        $("tvNetText").textContent = "Room Live — Ready for Phones";
-      });
-      peerObj.on("connection", conn => {
-        conn.on("data", msg => {
-          if(msg && msg.type === "ping"){ if(conn.open) conn.send({ type: "pong" }); return; }
-          handleClientMsg(msg, m => { if(conn.open) conn.send(m); }, conn);
+  $("tvNetText").textContent = "Connecting Room...";
+  connectRelay(client => {
+    mqClient = client;
+    client.subscribe(TOPIC_IN);
+    $("tvNetDot").classList.add("live");
+    $("tvNetText").textContent = "Room Live — Ready for Phones";
+    client.on("message", (topic, payload) => {
+      if(topic !== TOPIC_IN) return;
+      try{
+        const msg = JSON.parse(payload.toString());
+        handleClientMsg(msg, m => {
+          if(mqClient && mqClient.connected) mqClient.publish(topicPriv(msg.clientId), JSON.stringify(m));
         });
-        conn.on("close", () => {
-          for(const [cid, entry] of peers) if(entry.conn === conn) peers.delete(cid);
-        });
-      });
-      peerObj.on("disconnected", () => {
-        $("tvNetDot").classList.remove("live");
-        $("tvNetText").textContent = "Reconnecting...";
-        try{ peerObj.reconnect(); }catch(_){}
-      });
-      peerObj.on("error", err => {
-        if(err && err.type === "unavailable-id"){
-          currentRoom = genRoomCode();
-          T.room = currentRoom;
-          $("tvRoomCode").textContent = currentRoom;
-          const u = `${location.origin}${location.pathname}?room=${currentRoom}`;
-          $("tvJoinUrl").textContent = u.replace(/^https?:\/\//, "");
-          MiniQR.draw($("qrCanvas"), u);
-          $("openPhoneBtn").onclick = () => window.open(u, "_blank");
-          if(bc){ try{ bc.close(); }catch(_){} bc = new BroadcastChannel("bow-room-" + currentRoom); bindBC(); }
-          initPeer();
-          return;
-        }
-        $("tvNetDot").classList.add("live");
-        $("tvNetText").textContent = "Local Room Ready";
-      });
-    }catch(_){
+      }catch(_){}
+    });
+    client.on("offline", () => { $("tvNetDot").classList.remove("live"); $("tvNetText").textContent = "Reconnecting..."; });
+    client.on("reconnect", () => { $("tvNetText").textContent = "Reconnecting..."; });
+    client.on("connect", () => {
+      client.subscribe(TOPIC_IN);
       $("tvNetDot").classList.add("live");
-      $("tvNetText").textContent = "Local Room Ready";
-    }
-  }
-  initPeer();
+      $("tvNetText").textContent = "Room Live — Ready for Phones";
+    });
+  }, () => {
+    $("tvNetDot").classList.add("live");
+    $("tvNetText").textContent = "Local Room Ready";
+  });
 
   // Authoritative TV State
   const T = {
@@ -3163,6 +3193,7 @@ function startTvMode(){
     turn: 0,
     strokes: [],
     pending: null,
+    liveStrokes: {}, // clientId -> stroke (for simultaneous Free Draw)
     votes: {},      // voterId -> suspectId
     accusedIdx: -1,
     guessIdx: -1,
@@ -3173,8 +3204,12 @@ function startTvMode(){
   };
 
   function sendTo(cid, msg){
-    const entry = peers.get(cid);
-    if(entry) entry.send(msg);
+    if(mqClient && mqClient.connected){
+      try{ mqClient.publish(topicPriv(cid), JSON.stringify(msg)); }catch(_){}
+    }
+    if(bc){
+      try{ bc.postMessage({ _from: "tv", to: cid, msg }); }catch(_){}
+    }
   }
   function broadcastState(){
     const snap = {
@@ -3199,7 +3234,12 @@ function startTvMode(){
       result: T.result,
       categories: Object.keys(BUILT_IN_POOLS).sort((a,b)=>a.localeCompare(b))
     };
-    for(const cid of peers.keys()) sendTo(cid, snap);
+    if(mqClient && mqClient.connected){
+      try{ mqClient.publish(TOPIC_STATE, JSON.stringify(snap)); }catch(_){}
+    }
+    if(bc){
+      try{ bc.postMessage({ _from: "tv", to: null, msg: snap }); }catch(_){}
+    }
     renderTv();
   }
 
@@ -3226,8 +3266,8 @@ function startTvMode(){
     if(msg.type === "join"){
       let p = T.players.find(x => x.id === msg.clientId);
       if(!p){
-        if(T.phase !== "lobby" || T.players.length >= 12){
-          replyFn({ type: "error", message: T.phase !== "lobby" ? "Round already in progress" : "Room is full" });
+        if((T.phase !== "lobby" && T.phase !== "freedraw") || T.players.length >= 12){
+          replyFn({ type: "error", message: T.players.length >= 12 ? "Room is full" : "Round already in progress" });
           return;
         }
         const name = (msg.name || "").trim().slice(0, 16) || `Artist ${T.players.length + 1}`;
@@ -3236,8 +3276,49 @@ function startTvMode(){
         if(!T.hostId) T.hostId = p.id;
       }
       broadcastState();
-      if(T.phase !== "lobby") sendPrivateRoles();
+      if(T.phase !== "lobby" && T.phase !== "freedraw") sendPrivateRoles();
       return;
+    }
+
+    if(msg.type === "host_freedraw" && msg.clientId === T.hostId){
+      stopTvTimer();
+      T.phase = "freedraw";
+      T.strokes = [];
+      T.pending = null;
+      T.liveStrokes = {};
+      T.inspectPlayer = -1;
+      $("tvLobby").classList.add("hidden");
+      $("tvGame").classList.remove("hidden");
+      resizeTvCanvas();
+      broadcastState();
+      return;
+    }
+
+    if(T.phase === "freedraw"){
+      if(msg.type === "free_stroke_update" && msg.stroke){
+        T.liveStrokes[msg.clientId] = msg.stroke;
+        redrawTvCanvas();
+        return;
+      }
+      if(msg.type === "free_stroke_commit" && msg.stroke){
+        delete T.liveStrokes[msg.clientId];
+        T.strokes.push({ ...msg.stroke, ownerId: msg.clientId });
+        broadcastState();
+        return;
+      }
+      if(msg.type === "free_undo"){
+        for(let i = T.strokes.length - 1; i >= 0; i--){
+          if(T.strokes[i].ownerId === msg.clientId){ T.strokes.splice(i, 1); break; }
+        }
+        broadcastState();
+        return;
+      }
+      if(msg.type === "host_clear_wall" && msg.clientId === T.hostId){
+        T.strokes = [];
+        T.liveStrokes = {};
+        broadcastState();
+        return;
+      }
     }
 
     if(msg.type === "host_settings" && msg.clientId === T.hostId){
@@ -3430,6 +3511,13 @@ function startTvMode(){
     broadcastState();
   }
   $("tvResetBtn").onclick = resetToLobby;
+  $("tvFreeLobbyBtn").onclick = resetToLobby;
+  $("tvSaveWallBtn").onclick = () => {
+    const a = document.createElement("a");
+    a.download = `banksy-or-wanksy-wall-${T.room}.png`;
+    a.href = tvCanvas.toDataURL("image/png");
+    a.click();
+  };
 
   function startTvTimer(sec){
     stopTvTimer();
@@ -3464,6 +3552,7 @@ function startTvMode(){
       renderStrokeOn(tvCtx, tvCanvas.width, tvCanvas.height, st, dim ? 0.14 : 1, T.inspectPlayer === st.p ? 1.2 : 1);
     });
     if(T.pending) renderStrokeOn(tvCtx, tvCanvas.width, tvCanvas.height, T.pending, 1, 1);
+    Object.values(T.liveStrokes).forEach(st => renderStrokeOn(tvCtx, tvCanvas.width, tvCanvas.height, st, 1, 1));
   }
 
   function renderTv(){
@@ -3477,13 +3566,28 @@ function startTvMode(){
       if(p.id === T.hostId) card.appendChild(el("span", "crew-tag", "HOST"));
       lc.appendChild(card);
     });
-    $("tvLobbyStatus").textContent = T.players.length < 3
-      ? `Need ${3 - T.players.length} more player${3 - T.players.length === 1 ? "" : "s"} to start`
-      : `Ready — ${T.players.find(p => p.id === T.hostId)?.name || "Host"} can deal cards from their phone`;
+    const hostNm = T.players.find(p => p.id === T.hostId)?.name || "Host";
+    $("tvLobbyStatus").textContent = T.players.length === 0
+      ? "Scan the QR code to join on your phone"
+      : T.players.length < 3
+        ? `${hostNm} can start Free Draw now, or add ${3 - T.players.length} more for Banksy or Wanksy?`
+        : `Ready — ${hostNm} can start Free Draw or Deal Cards from their phone`;
 
     if(T.phase === "lobby") return;
 
     // Game render
+    const isFree = (T.phase === "freedraw");
+    $("tvGame").classList.toggle("freedraw-mode", isFree);
+    $("tvSaveWallBtn").classList.toggle("hidden", !isFree);
+    $("tvFreeLobbyBtn").classList.toggle("hidden", !isFree);
+    if(isFree){
+      $("tvTurnDot").style.background = "#f5e027";
+      $("tvTurnName").textContent = "Free Draw Wall";
+      $("tvTurnStep").textContent = `${T.players.length} Artist${T.players.length === 1 ? "" : "s"} · Room ${T.room}`;
+      $("tvOverlay").classList.add("hidden");
+      resizeTvCanvas();
+      return;
+    }
     $("tvRoundMeta").textContent = `Round ${T.round} · ${T.room}`;
     $("tvCatTitle").textContent = T.category;
 
@@ -3629,8 +3733,8 @@ function startPhoneMode(preRoom){
     lastPhaseKey: ""
   };
 
-  let activePeer = null, pingTimer = null;
-  async function connectAndJoin(roomCode, name){
+  let mqClient = null, retryJoinTimer = null;
+  function connectAndJoin(roomCode, name){
     P.room = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
     P.name = name.trim() || "Artist";
     if(P.room.length !== 4){ $("joinStatus").textContent = "Enter a 4-letter room code"; return; }
@@ -3638,30 +3742,23 @@ function startPhoneMode(preRoom){
     $("joinBtn").disabled = true;
     $("joinStatus").textContent = "Connecting to room " + P.room + "...";
 
-    let joined = false;
-    let failed = false;
+    let joined = false, failed = false;
     const failJoin = txt => {
       if(joined || failed) return;
       failed = true;
+      if(retryJoinTimer){ clearInterval(retryJoinTimer); retryJoinTimer = null; }
       $("joinStatus").textContent = txt;
       $("joinBtn").disabled = false;
     };
 
     const onMessage = msg => {
-      if(!msg || !msg.type || msg.type === "pong") return;
-      if(msg.type === "error"){
-        failJoin(msg.message);
-        return;
-      }
-      if(msg.type === "role"){
-        P.role = msg;
-        P.seenCard = false;
-        renderPhone();
-        return;
-      }
+      if(!msg || !msg.type) return;
+      if(msg.type === "error"){ failJoin(msg.message); return; }
+      if(msg.type === "role"){ P.role = msg; P.seenCard = false; renderPhone(); return; }
       if(msg.type === "state"){
         if(!joined){
           joined = true;
+          if(retryJoinTimer){ clearInterval(retryJoinTimer); retryJoinTimer = null; }
           $("phoneJoin").classList.add("hidden");
           $("phoneMain").classList.remove("hidden");
           $("phoneRoomTag").textContent = P.room;
@@ -3671,56 +3768,59 @@ function startPhoneMode(preRoom){
       }
     };
 
-    // 1. BroadcastChannel (instant same-browser connection)
+    const topicOut = `bow26/${P.room}/to-tv`;
+    const topicState = `bow26/${P.room}/state`;
+    const topicMine = `bow26/${P.room}/p/${P.id}`;
+
+    let bc = null;
     if("BroadcastChannel" in window){
-      const bc = new BroadcastChannel("bow-room-" + P.room);
+      bc = new BroadcastChannel("bow-room-" + P.room);
       bc.onmessage = ev => {
         const d = ev.data;
         if(!d || d._from !== "tv") return;
         if(d.to && d.to !== P.id) return;
         onMessage(d.msg);
       };
-      const bcSend = msg => bc.postMessage({ _from: "phone", msg: { ...msg, clientId: P.id } });
-      P.sendFn = bcSend;
-      bcSend({ type: "join", name: P.name });
     }
 
-    // 2. PeerJS (real phone -> TV over internet / GitHub Pages)
-    const peerOk = await loadPeerJS();
-    if(peerOk && !joined){
-      try{
-        if(activePeer){ try{ activePeer.destroy(); }catch(_){} }
-        if(pingTimer){ clearInterval(pingTimer); pingTimer = null; }
-        $("joinStatus").textContent = "Finding TV room " + P.room + "...";
-        const peer = new Peer(PEER_CFG);
-        activePeer = peer;
-        peer.on("open", () => {
-          if(joined) return;
-          $("joinStatus").textContent = "Linking to TV " + P.room + "...";
-          const conn = peer.connect("bow-tv-" + P.room, { reliable: true, serialization: "json" });
-          conn.on("open", () => {
-            if(!joined){
-              P.sendFn = msg => { if(conn.open) conn.send({ ...msg, clientId: P.id }); };
-              P.sendFn({ type: "join", name: P.name });
-              pingTimer = setInterval(() => { if(conn.open) conn.send({ type: "ping" }); }, 20000);
-            }
-          });
-          conn.on("data", onMessage);
-          conn.on("error", () => failJoin("Connection blocked by network. Try same Wi-Fi."));
-        });
-        peer.on("error", err => {
-          if(err && err.type === "peer-unavailable"){
-            failJoin("Room " + P.room + " not found. Make sure the TV shows Room Live.");
-          }
-        });
-      }catch(_){}
-    }
+    P.sendFn = msg => {
+      const payload = { ...msg, clientId: P.id };
+      if(mqClient && mqClient.connected){
+        try{ mqClient.publish(topicOut, JSON.stringify(payload)); }catch(_){}
+      }
+      if(bc){
+        try{ bc.postMessage({ _from: "phone", msg: payload }); }catch(_){}
+      }
+    };
+
+    // Try instant local BroadcastChannel first
+    if(bc) P.sendFn({ type: "join", name: P.name });
+
+    // Connect MQTT-over-WSS for real phones across Wi-Fi / 4G / 5G
+    if(mqClient){ try{ mqClient.end(true); }catch(_){} mqClient = null; }
+    connectRelay(client => {
+      if(joined) return;
+      mqClient = client;
+      $("joinStatus").textContent = "Joining room " + P.room + "...";
+      client.subscribe([topicState, topicMine], () => {
+        P.sendFn({ type: "join", name: P.name });
+        retryJoinTimer = setInterval(() => {
+          if(!joined && !failed) P.sendFn({ type: "join", name: P.name });
+          else { clearInterval(retryJoinTimer); retryJoinTimer = null; }
+        }, 1800);
+      });
+      client.on("message", (topic, payload) => {
+        try{ onMessage(JSON.parse(payload.toString())); }catch(_){}
+      });
+    }, () => {
+      if(!joined) failJoin("Could not reach game server. Check internet connection.");
+    });
 
     setTimeout(() => {
       if(!joined && !failed){
-        failJoin("Timed out finding room " + P.room + ". Check the code and TV status.");
+        failJoin("Room " + P.room + " not found. Make sure the TV shows Room Live.");
       }
-    }, 15000);
+    }, 12000);
   }
 
   $("joinBtn").onclick = () => connectAndJoin($("joinCodeInput").value, $("joinNameInput").value);
@@ -3756,6 +3856,10 @@ function startPhoneMode(preRoom){
     $("phonePeekBtn").classList.toggle("hidden", !P.role || st.phase === "lobby" || st.phase === "reveal" || st.phase === "over");
 
     const phaseKey = `${st.phase}-${st.round}-${st.activePlayerId}-${me?.ready}-${me?.voted}-${P.role?.round}`;
+    if(st.phase === "freedraw" && P.lastPhaseKey === "freedraw"){
+      if(P.redrawFreePad) P.redrawFreePad(st.strokes);
+      return;
+    }
     if(phaseKey === P.lastPhaseKey && st.phase === "draw" && st.activePlayerId === P.id){
       // Don't blow away the active canvas while drawing!
       return;
@@ -3798,17 +3902,29 @@ function startPhoneMode(preRoom){
         lineSel.onchange = () => send({ type: "host_settings", linesPer: +lineSel.value });
         box.appendChild(lineSel);
 
-        const startBtn = el("button", null, st.players.length < 3 ? `Need ${3 - st.players.length} More` : "Deal Secret Cards");
+        const startBtn = el("button", null, st.players.length < 3 ? `Classic Game (Need ${3 - st.players.length} More)` : "Deal Secret Cards (Classic)");
         startBtn.style.width = "100%"; startBtn.style.marginTop = "16px";
         startBtn.disabled = st.players.length < 3;
         startBtn.onclick = () => send({ type: "host_start" });
         box.appendChild(startBtn);
+
+        const freeBtn = el("button", "secondary", "Free Draw Mode (1+ Players)");
+        freeBtn.style.width = "100%"; freeBtn.style.marginTop = "10px";
+        freeBtn.onclick = () => send({ type: "host_freedraw" });
+        box.appendChild(freeBtn);
       } else {
         const wait = el("p", "status-line", "Waiting for Host to deal the cards");
         wait.style.marginTop = "14px";
         box.appendChild(wait);
       }
       body.appendChild(box);
+      return;
+    }
+
+    // --- FREE DRAW MODE (2-PLAYER / ALL-PLAYER SIMULTANEOUS WALL!) ---
+    if(st.phase === "freedraw"){
+      P.lastPhaseKey = "freedraw";
+      mountFreeDrawPad(body, st, me, isHost);
       return;
     }
 
@@ -4018,6 +4134,106 @@ function startPhoneMode(preRoom){
     }
     cv.addEventListener("pointerup", endDraw);
     cv.addEventListener("pointercancel", endDraw);
+  }
+
+  function mountFreeDrawPad(body, st, me, isHost){
+    const palette = ["#ff2a5f","#0099ff","#16a34a","#f97316","#f5e027","#9333ea","#111827","#ffffff"];
+    let curColor = me?.color || palette[0];
+    let myStroke = null, drawing = false, latestStrokes = st.strokes || [];
+
+    const top = el("div", "row"); top.style.width = "100%"; top.style.justifyContent = "space-between";
+    top.appendChild(el("div", "panel-title", "Free Draw Wall"));
+    const sw = el("div", "tool-switch");
+    const bSp = el("button", "tool-btn" + (P.tool === "spray" ? " active" : ""), "Spray");
+    const bMk = el("button", "tool-btn" + (P.tool === "marker" ? " active" : ""), "Marker");
+    bSp.onclick = () => { P.tool = "spray"; bSp.classList.add("active"); bMk.classList.remove("active"); };
+    bMk.onclick = () => { P.tool = "marker"; bMk.classList.add("active"); bSp.classList.remove("active"); };
+    sw.append(bSp, bMk);
+    top.appendChild(sw);
+
+    const cbar = el("div", "color-bar");
+    palette.forEach(col => {
+      const cb = el("button", "color-btn" + (col === curColor ? " sel" : ""));
+      cb.style.background = col;
+      cb.onclick = () => {
+        curColor = col;
+        [...cbar.children].forEach(c => c.classList.remove("sel"));
+        cb.classList.add("sel");
+      };
+      cbar.appendChild(cb);
+    });
+
+    const wrap = el("div", "phone-pad-wrap");
+    const cv = document.createElement("canvas"); cv.id = "phoneBoard";
+    wrap.appendChild(cv);
+
+    const actions = el("div", "row");
+    const undoBtn = el("button", "ghost small", "Undo My Line");
+    undoBtn.onclick = () => send({ type: "free_undo" });
+    actions.appendChild(undoBtn);
+    if(isHost){
+      const clr = el("button", "danger small", "Clear Wall");
+      clr.onclick = () => send({ type: "host_clear_wall" });
+      const lob = el("button", "ghost small", "Lobby");
+      lob.onclick = () => send({ type: "host_restart" });
+      actions.append(clr, lob);
+    }
+
+    body.append(top, cbar, wrap, actions);
+
+    const ctx = cv.getContext("2d");
+    let wallBuf = null;
+    const myIdx = st.players.findIndex(p => p.id === P.id);
+
+    function sizePad(){
+      const r = cv.getBoundingClientRect(); if(!r.width) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+      wallBuf = buildWallBuffer(cv.width, cv.height);
+      redrawPad();
+    }
+    function redrawPad(){
+      if(!cv.width) return;
+      if(wallBuf) ctx.drawImage(wallBuf, 0, 0);
+      latestStrokes.forEach(stItem => renderStrokeOn(ctx, cv.width, cv.height, stItem));
+      if(myStroke) renderStrokeOn(ctx, cv.width, cv.height, myStroke);
+    }
+    P.redrawFreePad = newStrokes => { latestStrokes = newStrokes || []; redrawPad(); };
+    requestAnimationFrame(sizePad);
+
+    let lastSent = 0;
+    function norm(e){
+      const r = cv.getBoundingClientRect();
+      return [Math.min(1, Math.max(0, (e.clientX - r.left)/r.width)), Math.min(1, Math.max(0, (e.clientY - r.top)/r.height))];
+    }
+    cv.addEventListener("pointerdown", e => {
+      e.preventDefault();
+      drawing = true;
+      try{ cv.setPointerCapture(e.pointerId); }catch(_){}
+      myStroke = { p: myIdx, color: curColor, tool: P.tool, seed: rnd(99999)+1, pts: [norm(e)] };
+      redrawPad();
+      send({ type: "free_stroke_update", stroke: myStroke });
+    });
+    cv.addEventListener("pointermove", e => {
+      if(!drawing || !myStroke) return;
+      const pt = norm(e), last = myStroke.pts[myStroke.pts.length - 1];
+      if((pt[0]-last[0])**2 + (pt[1]-last[1])**2 > 0.00002){
+        myStroke.pts.push(pt);
+        redrawPad();
+        const now = performance.now();
+        if(now - lastSent > 40){ lastSent = now; send({ type: "free_stroke_update", stroke: myStroke }); }
+      }
+    });
+    function endFree(){
+      if(!drawing || !myStroke) return;
+      drawing = false;
+      const fin = myStroke; myStroke = null;
+      latestStrokes.push(fin);
+      redrawPad();
+      send({ type: "free_stroke_commit", stroke: fin });
+    }
+    cv.addEventListener("pointerup", endFree);
+    cv.addEventListener("pointercancel", endFree);
   }
 }
 </script>
